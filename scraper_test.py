@@ -51,8 +51,8 @@ def generate_grid(lat_min, lat_max, lng_min, lng_max, grid_size=3):
 def run_grid_scraper():
     # --- CONFIGURATION ---
     CITY_NAME = city
-    SEARCH_QUERIES = ["Transporte"] # Add more queries here e.g. ["Transporte", "Logística"]
-    GRID_SIZE = 2
+    SEARCH_QUERIES = ["locales comerciales", "locales en renta", "traspaso de negocios", "plazas comerciales"] 
+    GRID_SIZE = 3
     # ---------------------
 
     print("Setting up Chrome options...")
@@ -74,25 +74,25 @@ def run_grid_scraper():
     all_reviews = []
     
     try:
-        # --- PHASE 0: GEOCODING ---
-        bounds = get_city_bounds(CITY_NAME)
-        if not bounds:
-            print("Using manual fallback bounds for Puebla.")
-            LAT_MIN, LAT_MAX = 18.98, 19.10
-            LNG_MIN, LNG_MAX = -98.28, -98.15
-        else:
-            LAT_MIN, LAT_MAX, LNG_MIN, LNG_MAX = bounds
+        # --- PHASE 0: COORDINATES & RADIUS ---
+        CENTER_LAT, CENTER_LNG = 19.003779, -98.243938
+        RADIUS_M = 1000
+        # 1000m is approx 0.009 decimal degrees
+        LAT_MIN, LAT_MAX = CENTER_LAT - 0.0045, CENTER_LAT + 0.0045
+        LNG_MIN, LNG_MAX = CENTER_LNG - 0.0045, CENTER_LNG + 0.0045
             
         # --- PHASE 1: HARVEST LINKS (GRID SEARCH) ---
-        grid_points = generate_grid(LAT_MIN, LAT_MAX, LNG_MIN, LNG_MAX, GRID_SIZE)
-        print(f"Generated {len(grid_points)} grid points for search in {CITY_NAME}.")
+        # Increased GRID_SIZE for better coverage in small area
+        grid_points = generate_grid(LAT_MIN, LAT_MAX, LNG_MIN, LNG_MAX, grid_size=3)
+        print(f"Generated {len(grid_points)} grid points for search around ({CENTER_LAT}, {CENTER_LNG}).")
         
         for idx, (lat, lng) in enumerate(grid_points):
             print(f"\n--- Grid Point {idx+1}/{len(grid_points)}: {lat:.4f}, {lng:.4f} ---")
             
             for query in SEARCH_QUERIES:
                 print(f"  Searching for: '{query}'")
-                url = f"https://www.google.com/maps/search/{query}/@{lat},{lng},14z"
+                # Zoom level 16 is approx 1km wide
+                url = f"https://www.google.com/maps/search/{query}/@{lat},{lng},16z"
                 
                 try:
                     driver.get(url)
@@ -104,11 +104,15 @@ def run_grid_scraper():
                     try:
                         results_container = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, feed_selector)))
                     except:
-                        print("    No results container found.")
+                        # Fallback for search results that don't have a feed (direct hit)
+                        current_url = driver.current_url
+                        if "/maps/place/" in current_url:
+                            unique_links.add(current_url)
+                            print(f"    Direct hit found: {current_url}")
                         continue
                     
-                    # Scroll
-                    for _ in range(3):
+                    # Scroll a bit more to ensure we get results in the radius
+                    for _ in range(5):
                         driver.execute_script('arguments[0].scrollTop = arguments[0].scrollHeight', results_container)
                         time.sleep(1.5)
                     
@@ -149,7 +153,36 @@ def run_grid_scraper():
                     if "address" in item_id: address = btn.text
                     elif "phone" in item_id: phone = btn.text.replace("Teléfono: ", "")
                 
-                all_businesses.append({"Name": name, "Address": address, "Phone": phone, "Link": link})
+                # Visits / Popularity
+                popularity_score = "N/A"
+                try:
+                    # Look for popular times bars
+                    popularity_bars = driver.find_elements(By.CSS_SELECTOR, "div.g27Y4c")
+                    if popularity_bars:
+                        # Find the current or "usually" bar
+                        # This logic estimates 'visits' based on peak popularity
+                        # We'll calculate a simple score based on bar heights
+                        scores = []
+                        for bar in popularity_bars:
+                            aria = bar.get_attribute("aria-label")
+                            if aria and "popular" in aria.lower():
+                                # e.g. "70% popular a las 12:00."
+                                try:
+                                    percent = int(aria.split("%")[0].split(" ")[-1])
+                                    scores.append(percent)
+                                except: pass
+                        if scores:
+                            # Using average of peaks as a proxy
+                            popularity_score = sum(scores) / len(scores)
+                except: pass
+
+                all_businesses.append({
+                    "Name": name, 
+                    "Address": address, 
+                    "Phone": phone, 
+                    "Link": link,
+                    "PopularityScore": popularity_score
+                })
                 
                 # Reviews
                 keywords = ["Reviews", "Opiniones", "Revisiones", "Reseñas"]
